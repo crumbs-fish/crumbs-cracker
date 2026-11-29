@@ -1,5 +1,10 @@
 # 更新日志
 
+## 未发布
+
+- 跑前估算：组合数 ÷ 实测速度（hashcat -b 采样一次，按「引擎路径 + 模式」缓存到 ~/.crumbs-cracker/bench.json）
+- 断点续爆：逐位尝试记录已完成长度，--resume 跳过、--fresh 重来、--state-dir 换位置；hashcat 6/7 顺带接 --restore
+- 新增 tests/test_eta_resume.py：23 项纯逻辑测试，不依赖真引擎
 ## 1.0.0 - 2026-11-22
 
 第一次公开。

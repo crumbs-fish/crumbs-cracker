@@ -330,8 +330,8 @@ def _terminate_process(proc):
             pass
 
 
-def run_cmd(cmd, cwd=None, stdin_text=None, stdin_path=None):
-    """列表参数运行外部程序；stdin_text 非空时喂入子进程 stdin，stdin_path 非空时用文件句柄重定向；Ctrl+C 时 terminate/kill。"""
+def run_cmd(cmd, cwd=None, stdin_text=None, stdin_path=None, timeout=None):
+    """列表参数运行外部程序；stdin_text 非空时喂入子进程 stdin，stdin_path 非空时用文件句柄重定向；timeout 秒内没跑完就 terminate/kill；Ctrl+C 时 terminate/kill。"""
     argv = [str(c) for c in cmd]
     stdin_fh = open(stdin_path, "rb") if stdin_path is not None else None
     try:
@@ -346,7 +346,10 @@ def run_cmd(cmd, cwd=None, stdin_text=None, stdin_path=None):
             errors="replace",
         )
         try:
-            out, err = proc.communicate(stdin_text)
+            out, err = proc.communicate(stdin_text, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _terminate_process(proc)
+            raise AcrackError("外部命令超时（%s 秒）: %s" % (timeout, argv[0]))
         except KeyboardInterrupt:
             _terminate_process(proc)
             raise
@@ -757,6 +760,13 @@ GPU 加速
   单次攻击最多约 1.8e19 种（2^64）。逐位尝试按单个长度分别比：撑得住就继续下一位，
   撑不住就停（?a 的 1-12 位实际只跑 1-9 位）；单轮攻击超限才整单报错。
 
+
+跑前估算与断点续爆
+  开跑前按「组合数 ÷ 实测速度」估时间；首次会调 hashcat -b 采样，结果缓存在 ~/.crumbs-cracker/bench.json
+    --no-eta 不打印估算    --bench 强制重新测速    --state-dir DIR 换个目录（默认 ~/.crumbs-cracker）
+  逐位尝试会记进度，中断后同一条命令加 --resume 跳过跑完的位数；--fresh 丢掉重来
+    ./crumbs-cracker.sh crack -a mask -m '?d' --len-min 1 --len-max 9 --resume 压缩包.zip
+  hashcat 6/7 顺带接引擎自己的 restore；hashcat 8 起 --restore 只打印命令，只按长度续
 纯暴力常用掩码
   4 位数字        -m '?d?d?d?d'
   6 位小写        -m '?l?l?l?l?l?l'
@@ -847,6 +857,11 @@ def build_parser():
                          help="逐位尝试的起始长度：-m 只写单元（如 '?d'），从 N 位开始，配合 --len-max 使用")
     p_crack.add_argument("--len-max", type=int, metavar="N", help="逐位尝试的结束长度（含）")
     p_crack.add_argument("--dry-run", action="store_true", help="只打印将执行的破解/复核命令（会先运行提取器与 hashcat --identify 确定模式）")
+    p_crack.add_argument("--no-eta", action="store_true", help="不打印跑前耗时估算")
+    p_crack.add_argument("--bench", action="store_true", help="强制重新测速（默认复用 ~/.crumbs-cracker/bench.json）")
+    p_crack.add_argument("--resume", action="store_true", help="接着上次没跑完的进度（长度粒度；hashcat 6/7 还会接引擎自己的 restore）")
+    p_crack.add_argument("--fresh", action="store_true", help="丢掉上次留下的进度，从头开始")
+    p_crack.add_argument("--state-dir", type=Path, help="进度与测速缓存目录（默认 ~/.crumbs-cracker）")
     _add_common(p_crack)
     return parser
 
@@ -1286,6 +1301,8 @@ def _crack_body(args):
                 potfile = hc_tmp / "hashcat.pot"
                 outfile = hc_tmp / "hashcat.out"
                 crack_cmd = _hashcat_cmd(tools["hashcat"], mode, args, backend, hashfile, potfile, outfile)
+                crack_cmd += _hashcat_resume_args(args, tools["hashcat"])
+                _show_eta(args, engine, tools, mode, label=getattr(args, "_eta_label", None))
                 print("正在用 hashcat (%s) 破解，模式 %s；运行期间不打印进度，结束会显示结果"
                       % (backend, mode), file=sys.stderr)
                 proc = run_cmd(crack_cmd, cwd=_hashcat_cwd(tools["hashcat"]))
@@ -1310,6 +1327,7 @@ def _crack_body(args):
                 shutil.rmtree(hc_tmp, ignore_errors=True)
         else:
             potfile = tmp / "john.pot"
+            _show_eta(args, "john", tools, None, label=getattr(args, "_eta_label", None))
             crack_cmd = _john_cmd(tools["john"], args, hashfile, potfile)
             proc = run_cmd(crack_cmd, cwd=str(tmp), stdin_path=_john_stdin_path(args))
             check_crack_result(proc, "john")
@@ -1356,6 +1374,18 @@ def run_crack(args):
         return EXIT_FOUND
 
     unit = args.mask or ""
+    resume = None if getattr(args, "fresh", False) else _load_resume(args)
+    done_lengths = []
+    ran = []
+    if resume:
+        done_lengths = [int(x) for x in resume.get("done_lengths", [])]
+        if done_lengths and getattr(args, "resume", False):
+            ui_info("接着上次继续：跳过已完成的 %s 位" % "、".join(str(x) for x in done_lengths))
+        elif done_lengths:
+            ui_info("上次留下的进度：已完成 %s 位；加 --resume 跳过这几轮，加 --fresh 丢掉"
+                    % "、".join(str(x) for x in done_lengths))
+    elif getattr(args, "fresh", False):
+        _clear_resume(args)
     total_started = time.time()
     last = None
     done = []
@@ -1364,14 +1394,22 @@ def run_crack(args):
         if _keyspace_one(args, length) > _HC_KEYSPACE_LIMIT:
             ui_warn("%d 位的组合数超出 hashcat 单次上限 2^64，停止逐位尝试" % length)
             break
+        if length in done_lengths:
+            ui_info("跳过已完成长度 %d 位" % length)
+            done.append(length)
+            continue
         sub = argparse.Namespace(**vars(args))
         sub.mask = unit * length
         sub.len_min = sub.len_max = None  # 掩码已展开成完整长度，别再让校验重复相乘
         label = "字典词 + %d 位后缀" % length if args.attack == "hybrid" else "%d 位" % length
+        sub._eta_label = label
         ui_progress(i, len(lengths), label, sub.mask)
+        _save_resume(args, {"done_lengths": done_lengths, "current": length})
+        ran.append(length)
         res = _crack_body(sub)
         res["duration"] = time.time() - total_started
         if res.get("password") is not None:
+            _clear_resume(args)
             ui_ok("第 %d 轮命中，长度 %d 位" % (i, length))
             return _emit_report(sub, res, length_hint=length)
         ui_info("第 %d 轮未命中（%s），继续下一位" % (i, label))
@@ -1380,13 +1418,218 @@ def run_crack(args):
     if not done:
         raise AcrackError("没有可尝试的位数：起始长度的组合数已超出 hashcat 单次上限 2^64≈1.8e19，"
                           "请缩小字符集或改用字典")
-    span = (done[0], done[-1])
+    _clear_resume(args)
+    span = (ran[0], ran[-1]) if ran else (done[0], done[-1])
     ui_warn("已尝试 %d-%d 位全部长度，均未命中" % span)
     last = last or {"engine": None, "backend": None, "warning": None, "duration": 0.0}
     last["duration"] = time.time() - total_started
     return _emit_report(args, last, length_range=span)
 
 
+# ---------------- 跑前 ETA 与断点续爆 ----------------
+
+_STATE_ENV = "CRUMBS_STATE_DIR"
+_HC_SESSION = "crumbs"
+
+
+def _state_dir(args=None):
+    """进度与测速缓存目录：--state-dir > 环境变量 CRUMBS_STATE_DIR > ~/.crumbs-cracker。"""
+    explicit = getattr(args, "state_dir", None) if args is not None else None
+    if explicit:
+        return Path(explicit).expanduser()
+    env = os.environ.get(_STATE_ENV)
+    if env:
+        return Path(env).expanduser()
+    return Path(os.path.expanduser("~")) / ".crumbs-cracker"
+
+
+def _fmt_duration(seconds):
+    if seconds is None:
+        return "未知"
+    if seconds < 1:
+        return "不到 1 秒"
+    if seconds < 60:
+        return "%.0f 秒" % seconds
+    if seconds < 3600:
+        return "%.1f 分钟" % (seconds / 60.0)
+    if seconds < 86400:
+        return "%.1f 小时" % (seconds / 3600.0)
+    if seconds < 31536000:
+        return "%.1f 天" % (seconds / 86400.0)
+    return "%.1f 年" % (seconds / 31536000.0)
+
+
+def _parse_speed(text):
+    """从 hashcat -b 输出里取最快的一条 Speed（H/s），失败返回 None。"""
+    best = None
+    for m in re.finditer(r"Speed[^\n]*?:[^\n]*?([\d.]+)\s*([kKmMgGtT]?)H/s", text):
+        value = float(m.group(1))
+        unit = m.group(2).upper()
+        factor = {"": 1.0, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}[unit]
+        speed = value * factor
+        if best is None or speed > best:
+            best = speed
+    return best
+
+
+def _load_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _save_json(path, data):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _bench_key(tool, mode):
+    try:
+        stat = os.stat(str(tool))
+        fingerprint = "%s|%d|%d" % (os.path.abspath(str(tool)), stat.st_size, int(stat.st_mtime))
+    except OSError:
+        fingerprint = os.path.abspath(str(tool))
+    return "hashcat|%s|%s" % (fingerprint, mode)
+
+
+def _hashcat_speed(tool, mode, args=None):
+    """该设备跑某个 mode 的速度（H/s）：默认读缓存，--bench 强制重测。"""
+    cache_path = _state_dir(args) / "bench.json"
+    cache = _load_json(cache_path, {})
+    key = _bench_key(tool, mode)
+    cached = cache.get(key)
+    if cached and not getattr(args, "bench", False):
+        return cached.get("speed_hs"), "缓存"
+    try:
+        proc = run_cmd([tool, "-b", "-m", str(mode), "--quiet"], cwd=_hashcat_cwd(tool), timeout=180)
+    except AcrackError:
+        return None, "测速超时"
+    speed = _parse_speed((proc.stdout or "") + (proc.stderr or ""))
+    if speed:
+        cache[key] = {"speed_hs": speed, "mode": str(mode), "ts": int(time.time())}
+        _save_json(cache_path, cache)
+        return speed, "实测"
+    return None, "测速失败"
+
+
+def _round_keyspace(args):
+    """本轮要试的候选数（掩码已展开，hybrid 已乘字典行数）。"""
+    if args.attack == "wordlist":
+        return _wordlist_lines(args.wordlist)
+    return _keyspace_for(args, args.mask or "")
+
+
+def _show_eta(args, engine, tools, hashcat_mode, label=None):
+    """跑前估算：本轮组合数 → 测速（缓存/实测）→ 预计耗时。写 stderr，不污染 --json。"""
+    if getattr(args, "no_eta", False) or getattr(args, "json", False) or getattr(args, "dry_run", False):
+        return
+    try:
+        keyspace = _round_keyspace(args)
+    except (TypeError, OSError):
+        keyspace = None
+    speed = None
+    source = "未知"
+    if engine == "hashcat" and hashcat_mode and tools.get("hashcat"):
+        speed, source = _hashcat_speed(tools["hashcat"], hashcat_mode, args)
+    print("", file=sys.stderr)
+    print("  跑前估算" + ("（%s）" % label if label else ""), file=sys.stderr)
+    print("    本轮组合数   %s" % (_fmt_count(keyspace) if keyspace else "未知"), file=sys.stderr)
+    if speed:
+        eta = keyspace / speed if keyspace else None
+        print("    实测速度     %s H/s（%s）" % (_fmt_count(speed), source), file=sys.stderr)
+        print("    预计耗时     %s" % _fmt_duration(eta), file=sys.stderr)
+    else:
+        if engine != "hashcat":
+            reason = "john 不提供测速"
+        elif source == "未知":
+            reason = "未测速"
+        else:
+            reason = source
+        print("    预计耗时     未知（%s）" % reason, file=sys.stderr)
+
+
+def _hashcat_major(tool):
+    try:
+        proc = run_cmd([tool, "--version"], timeout=20)
+    except (AcrackError, OSError):
+        return None
+    m = re.search(r"v?(\d+)\.", (proc.stdout or "") + (proc.stderr or ""))
+    return int(m.group(1)) if m else None
+
+
+def _hashcat_session_file(session=_HC_SESSION):
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return Path(base) / "hashcat" / "sessions" / (session + ".restore")
+
+
+def _resume_signature(args):
+    archive = args.archive.resolve()
+    sig = {
+        "archive": str(archive),
+        "attack": args.attack,
+        "mask": args.mask,
+        "charset1": getattr(args, "charset1", None),
+        "len_min": getattr(args, "len_min", None),
+        "len_max": getattr(args, "len_max", None),
+        "engine": args.engine,
+    }
+    try:
+        st = archive.stat()
+        sig["size"] = st.st_size
+        sig["mtime"] = int(st.st_mtime)
+    except OSError:
+        pass
+    if args.wordlist is not None:
+        wl = args.wordlist.resolve()
+        sig["wordlist"] = str(wl)
+        try:
+            sig["wordlist_size"] = wl.stat().st_size
+        except OSError:
+            pass
+    return sig
+
+
+def _resume_path(args):
+    return _state_dir(args) / "resume.json"
+
+
+def _load_resume(args):
+    data = _load_json(_resume_path(args), None)
+    if not isinstance(data, dict):
+        return None
+    if data.get("signature") != _resume_signature(args):
+        return None
+    return data
+
+
+def _save_resume(args, data):
+    payload = dict(data)
+    payload["signature"] = _resume_signature(args)
+    payload["updated"] = int(time.time())
+    _save_json(_resume_path(args), payload)
+
+
+def _clear_resume(args):
+    try:
+        _resume_path(args).unlink()
+    except OSError:
+        pass
+
+def _hashcat_resume_args(args, tool):
+    """--resume 时给 hashcat 加 --restore；8.0 起该参数只打印续跑命令，故改为提示后从头跑。"""
+    if not getattr(args, "resume", False):
+        return []
+    if not _hashcat_session_file().is_file():
+        return []
+    major = _hashcat_major(tool)
+    if major is not None and major >= 8:
+        ui_warn("hashcat %d 起 --restore 只打印续跑命令、不再自己跑；本轮从头开始（跨轮进度仍按长度记录）" % major)
+        return []
+    return ["--restore"]
 # ---------------- 交互式向导 ----------------
 WIZ_CHARSETS = [
     ("1", "?d", None, "纯数字 0-9"),
